@@ -26,13 +26,21 @@
       </div>
 
       <div class="sidebar-controls">
-        <input id="search-input" class="search-input" type="text" placeholder="搜索账号名称或备注..." />
+        <input id="search-input" class="search-input" type="text" placeholder="搜索账号名称、备注或代理..." />
         <div class="sidebar-actions-row">
           <button id="btn-add-account" class="btn btn-primary btn-sm flex-1" title="新增账号 (Ctrl+N)">
             + 添加账号
           </button>
           <button id="btn-launch-all" class="btn btn-secondary btn-sm" title="后台同时启动所有账号">
             全部启动
+          </button>
+        </div>
+        <div class="mode-switch" role="group" aria-label="默认打开方式">
+          <button type="button" id="mode-btn-external" class="mode-btn active" data-mode="external" title="使用本机独立 Chrome/Edge 隔离窗口（推荐，支持 Google 登录）">
+            独立 Chrome
+          </button>
+          <button type="button" id="mode-btn-embedded" class="mode-btn" data-mode="embedded" title="在工作台右侧内置标签视图中直接打开">
+            内置视图
           </button>
         </div>
       </div>
@@ -116,35 +124,92 @@
         </div>
       </header>
 
-      <!-- Placeholder Stage (visible when no account is selected or modal is open) -->
+      <!-- Welcome Stage -->
       <section id="empty-stage" class="empty-stage">
         <div class="welcome-card">
           <div class="welcome-icon">H</div>
           <h1>Hark 多账号桌面工作台</h1>
           <p class="welcome-desc">
-            每个账号均运行在完全独立的浏览器沙盒分区中，Cookie、本地存储与代理互不干扰，支持多账号同时在线、秒级切换与独立窗口并排操作。
+            每个账号均运行在完全独立的浏览器沙盒分区与独立 Profile 中，Cookie、本地存储与代理互不干扰，支持多账号同时在线、秒级切换与独立窗口并排操作。
           </p>
           <div class="feature-grid">
             <div class="feature-item">
-              <strong>独立会话隔离</strong>
-              <span>各账号登录态持久化保存，重启免重复登录</span>
+              <strong>双模式会话隔离</strong>
+              <span>支持独立 Chrome/Edge 窗口（完整兼容 Google 登录）与内置视图快切</span>
             </div>
             <div class="feature-item">
               <strong>独立 / 全局代理</strong>
-              <span>支持为每个账号单独配置 HTTP / SOCKS5 代理</span>
+              <span>支持为每个账号单独配置 HTTP / SOCKS5 代理并一键连通性测速</span>
             </div>
             <div class="feature-item">
-              <strong>多窗口并排</strong>
-              <span>支持将任意账号弹出为独立窗口同时对照操作</span>
+              <strong>托盘与多窗口并排</strong>
+              <span>支持托盘菜单快捷切号、弹出独立窗口及多账号并排对照操作</span>
             </div>
             <div class="feature-item">
-              <strong>快捷键切换</strong>
-              <span>Ctrl + 1~9 快速切换账号，Ctrl + N 新增账号</span>
+              <strong>快捷键与排序</strong>
+              <span>Ctrl + 1~9 快速切换账号，Ctrl + N 新增账号，支持拖拽感上下排序</span>
             </div>
           </div>
           <div class="welcome-actions">
             <button id="btn-welcome-start" class="btn btn-primary">打开第一个账号</button>
             <button id="btn-welcome-add" class="btn btn-secondary">+ 新建账号配置</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- External Browser Mode Account Status Stage -->
+      <section id="external-stage" class="external-stage hidden">
+        <div class="external-card">
+          <div class="external-card-header">
+            <div id="ext-avatar" class="ext-avatar">H</div>
+            <div class="ext-title-wrap">
+              <div class="ext-title-row">
+                <h2 id="ext-name">账号名称</h2>
+                <span id="ext-status-badge" class="status-pill">未启动</span>
+              </div>
+              <div id="ext-note" class="ext-note">暂无备注</div>
+            </div>
+          </div>
+
+          <div class="ext-info-grid">
+            <div class="ext-info-item">
+              <span class="ext-info-label">入口网址</span>
+              <span id="ext-url" class="ext-info-value">https://hark.com</span>
+            </div>
+            <div class="ext-info-item">
+              <span class="ext-info-label">代理配置</span>
+              <span id="ext-proxy" class="ext-info-value">跟随全局/系统代理</span>
+            </div>
+            <div class="ext-info-item ext-info-wide">
+              <span class="ext-info-label">当前隔离模式</span>
+              <span class="ext-info-value">独立 Chrome / Edge Profile 隔离窗口（完整兼容 Google / Apple / Meta 第三方登录）</span>
+            </div>
+          </div>
+
+          <div class="ext-actions-primary">
+            <button id="btn-ext-launch" class="btn btn-primary">用独立 Chrome / Edge 打开</button>
+            <button id="btn-ext-switch-embedded" class="btn btn-secondary">改用内置隔离视图打开</button>
+          </div>
+
+          <div class="ext-actions-secondary">
+            <button id="btn-ext-popout" class="btn btn-secondary btn-sm">弹出内置独立窗口</button>
+            <button id="btn-ext-open-profile" class="btn btn-secondary btn-sm">打开 Profile 目录</button>
+            <button id="btn-ext-clear-session" class="btn btn-secondary btn-sm danger-text">清除登录缓存</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Embedded View Load Error Stage -->
+      <section id="error-stage" class="error-stage hidden">
+        <div class="error-card">
+          <div class="error-badge">页面加载失败</div>
+          <h2 id="err-title">无法加载目标页面</h2>
+          <p id="err-desc" class="error-desc">请检查网络连接或代理配置。</p>
+          <div id="err-url" class="error-url"></div>
+          <div class="error-actions">
+            <button id="btn-err-retry" class="btn btn-primary">重新加载</button>
+            <button id="btn-err-settings" class="btn btn-secondary">检查代理设置</button>
+            <button id="btn-err-external" class="btn btn-secondary">改用独立 Chrome 打开</button>
           </div>
         </div>
       </section>
@@ -181,7 +246,14 @@
 
         <div class="form-group">
           <label for="acc-proxy">独立代理（选填，留空则使用全局设置或系统代理）</label>
-          <input id="acc-proxy" type="text" placeholder="例如：http://127.0.0.1:7890 或 socks5://user:pass@ip:port" />
+          <div class="input-with-btn">
+            <input id="acc-proxy" type="text" placeholder="例如：http://127.0.0.1:7890 或 socks5://user:pass@ip:port" />
+            <button type="button" id="btn-test-acc-proxy" class="btn btn-secondary btn-sm">测试代理</button>
+          </div>
+          <div id="acc-proxy-result" class="proxy-test-result hidden"></div>
+          <div id="acc-proxy-auth-hint" class="hint-text hidden">
+            提示：独立 Chrome 命令行模式暂不支持在参数中直接携带代理账号密码，如需使用带认证代理请切换到「内置视图」模式。
+          </div>
         </div>
 
         <div class="form-group">
@@ -218,7 +290,10 @@
   <div id="settings-modal" class="modal-backdrop hidden">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h2>全局设置与数据管理</h2>
+        <div class="modal-title-group">
+          <h2>全局设置与数据管理</h2>
+          <span id="app-version-badge" class="version-badge">v1.1.0</span>
+        </div>
         <button class="icon-btn modal-close" data-close="settings-modal">✕</button>
       </div>
       <form id="settings-form" class="modal-body">
@@ -229,7 +304,11 @@
 
         <div class="form-group">
           <label for="set-global-proxy">全局默认代理（选填，留空则跟随 Windows 系统代理）</label>
-          <input id="set-global-proxy" type="text" placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:10808" />
+          <div class="input-with-btn">
+            <input id="set-global-proxy" type="text" placeholder="例如：http://127.0.0.1:7890 或 socks5://127.0.0.1:10808" />
+            <button type="button" id="btn-test-global-proxy" class="btn btn-secondary btn-sm">测试代理</button>
+          </div>
+          <div id="global-proxy-result" class="proxy-test-result hidden"></div>
         </div>
 
         <div class="form-group">
@@ -244,7 +323,12 @@
 
         <div class="form-group">
           <label for="set-browser-path">独立浏览器路径（选填，留空自动检测本机 Chrome / Edge）</label>
-          <input id="set-browser-path" type="text" placeholder="例如：C:\Program Files\Google\Chrome\Application\chrome.exe" />
+          <div class="input-with-btn">
+            <input id="set-browser-path" type="text" placeholder="例如：C:\Program Files\Google\Chrome\Application\chrome.exe" />
+            <button type="button" id="btn-pick-browser" class="btn btn-secondary btn-sm">浏览...</button>
+            <button type="button" id="btn-detect-browser" class="btn btn-secondary btn-sm">自动检测</button>
+          </div>
+          <div id="detected-browser-hint" class="hint-text"></div>
         </div>
 
         <div class="form-group checkbox-row">
@@ -252,9 +336,23 @@
           <label for="set-tray">点击关闭按钮时最小化到系统托盘（保持多账号后台在线）</label>
         </div>
 
+        <div class="form-group">
+          <div class="checkbox-row">
+            <input id="set-auto-launch" type="checkbox" />
+            <label for="set-auto-launch">随 Windows 开机自动启动（静默最小化到托盘）</label>
+          </div>
+          <div id="auto-launch-dev-hint" class="hint-text hidden">
+            当前为源码开发运行模式，开机自启将在打包后的正式安装版 / 便携版中生效。
+          </div>
+        </div>
+
         <div class="data-box">
           <div class="data-box-label">数据存储目录</div>
           <div id="data-path-text" class="data-path"></div>
+          <div class="checkbox-row mb-8">
+            <input id="chk-export-strip-auth" type="checkbox" checked />
+            <label for="chk-export-strip-auth">导出账号配置时移除代理用户名与密码（脱敏导出）</label>
+          </div>
           <div class="data-actions">
             <button type="button" id="btn-open-data-dir" class="btn btn-secondary btn-sm">打开数据目录</button>
             <button type="button" id="btn-export-accounts" class="btn btn-secondary btn-sm">导出账号配置</button>

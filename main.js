@@ -8,7 +8,8 @@ const {
   Tray,
   nativeImage,
   shell,
-  dialog
+  dialog,
+  screen
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -16,9 +17,10 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 // ---------- Portable Mode Support ----------
-// If a file named "portable.flag" exists next to the executable or project root,
-// store all account configs and isolated session data inside ./data
-const exeDir = app.isPackaged ? path.dirname(app.getPath('exe')) : __dirname;
+// Prefer PORTABLE_EXECUTABLE_DIR so single-file portable builds detect portable.flag next to the outer exe
+const exeDir =
+  process.env.PORTABLE_EXECUTABLE_DIR ||
+  (app.isPackaged ? path.dirname(app.getPath('exe')) : __dirname);
 const portableFlagPath = path.join(exeDir, 'portable.flag');
 if (fs.existsSync(portableFlagPath) || process.argv.includes('--portable')) {
   const portableDataDir = path.join(exeDir, 'data');
@@ -33,7 +35,7 @@ if (!gotLock) {
 }
 
 // ---------- Constants & State ----------
-const DEFAULT_MUSE_URL = 'https://hark.com';
+const DEFAULT_HARK_URL = 'https://hark.com';
 const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -63,6 +65,7 @@ const accountViews = new Map(); // accountId -> WebContentsView
 const popoutWindows = new Map(); // accountId -> BrowserWindow
 const externalBrowserProcs = new Map(); // accountId -> ChildProcess
 const proxyAuthMap = new Map(); // partition -> { username, password }
+let saveBoundsTimer = null;
 
 // ---------- Storage Helpers ----------
 function getAccountsFile() {
@@ -75,12 +78,16 @@ function getSettingsFile() {
 
 function loadSettings() {
   const defaults = {
-    defaultUrl: DEFAULT_MUSE_URL,
+    defaultUrl: DEFAULT_HARK_URL,
     globalProxy: '',
     minimizeToTray: true,
     userAgent: DEFAULT_USER_AGENT,
     externalBrowserMode: true,
-    browserPath: ''
+    browserPath: '',
+    autoLaunch: false,
+    sidebarCollapsed: false,
+    lastActiveAccountId: '',
+    windowBounds: null
   };
   try {
     const file = getSettingsFile();
@@ -94,10 +101,10 @@ function loadSettings() {
   return defaults;
 }
 
-function saveSettings(settings) {
+function saveSettings(nextSettings) {
   const file = getSettingsFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(settings, null, 2), 'utf8');
+  fs.writeFileSync(file, JSON.stringify(nextSettings, null, 2), 'utf8');
 }
 
 function loadAccounts() {
@@ -116,7 +123,7 @@ function loadAccounts() {
       id: generateId(),
       name: 'Hark 主账号',
       note: '主力日常使用',
-      url: DEFAULT_MUSE_URL,
+      url: DEFAULT_HARK_URL,
       proxy: '',
       userAgent: '',
       color: '#6366f1',
@@ -126,7 +133,7 @@ function loadAccounts() {
       id: generateId(),
       name: 'Hark 备用账号 2',
       note: '备用额度账号',
-      url: DEFAULT_MUSE_URL,
+      url: DEFAULT_HARK_URL,
       proxy: '',
       userAgent: '',
       color: '#10b981',
@@ -137,10 +144,10 @@ function loadAccounts() {
   return initial;
 }
 
-function saveAccounts(accounts) {
+function saveAccounts(list) {
   const file = getAccountsFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(accounts, null, 2), 'utf8');
+  fs.writeFileSync(file, JSON.stringify(list, null, 2), 'utf8');
 }
 
 function generateId() {
@@ -149,6 +156,18 @@ function generateId() {
 
 let settings = null;
 let accounts = [];
+
+function applyAutoLaunch(enabled) {
+  if (!app.isPackaged) return;
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: Boolean(enabled),
+      args: ['--hidden']
+    });
+  } catch (err) {
+    console.error('Failed to apply login item settings:', err);
+  }
+}
 
 // ---------- Proxy Helpers ----------
 function parseProxyString(rawProxy) {
@@ -160,6 +179,7 @@ function parseProxyString(rawProxy) {
       ? trimmed
       : `http://${trimmed}`;
     const parsed = new URL(normalized);
+    if (!parsed.hostname) return null;
     const protocol = parsed.protocol.replace(':', '').toLowerCase();
     const hostPort = `${parsed.hostname}${parsed.port ? ':' + parsed.port : ''}`;
     const rules = `${protocol}://${hostPort}`;
@@ -175,6 +195,13 @@ function parseProxyString(rawProxy) {
     console.error('Invalid proxy string:', trimmed, err);
     return null;
   }
+}
+
+function stripProxyCredentials(rawProxy) {
+  const trimmed = (rawProxy || '').trim();
+  if (!trimmed) return '';
+  const parsed = parseProxyString(trimmed);
+  return parsed ? parsed.proxyRules : trimmed;
 }
 
 async function applyProxyToSession(ses, partition, accountProxy) {
@@ -225,7 +252,7 @@ function isAuthOrAllowedPopup(targetUrl, accountUrl) {
   return false;
 }
 
-// ---------- Account View Management ----------
+// ---------- Account View & State Management ----------
 function getPartition(accountId) {
   return `persist:hark_${accountId}`;
 }
@@ -234,6 +261,52 @@ function notifyRenderer(channel, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload);
   }
+}
+
+function getAllRunningIds() {
+  return Array.from(
+    new Set([...accountViews.keys(), ...popoutWindows.keys(), ...externalBrowserProcs.keys()])
+  );
+}
+
+function getRunningStatePayload() {
+  return {
+    runningIds: getAllRunningIds(),
+    embeddedIds: Array.from(accountViews.keys()),
+    externalIds: Array.from(externalBrowserProcs.keys()),
+    popoutIds: Array.from(popoutWindows.keys())
+  };
+}
+
+function notifyRunningAccounts() {
+  notifyRenderer('running-accounts-changed', getRunningStatePayload());
+  rebuildTrayMenu();
+}
+
+function attachContextMenu(wc, parentWin) {
+  wc.on('context-menu', (_e, params) => {
+    const menuItems = [];
+    if (params.selectionText) {
+      menuItems.push({ role: 'copy', label: '复制' });
+    }
+    if (params.isEditable) {
+      menuItems.push({ role: 'cut', label: '剪切' });
+      menuItems.push({ role: 'paste', label: '粘贴' });
+      menuItems.push({ role: 'selectAll', label: '全选' });
+    }
+    if (params.linkURL) {
+      menuItems.push({
+        label: '在默认浏览器打开链接',
+        click: () => shell.openExternal(params.linkURL)
+      });
+    }
+    if (menuItems.length > 0) menuItems.push({ type: 'separator' });
+    menuItems.push(
+      { label: '刷新页面', click: () => wc.reload() },
+      { label: '打开开发者工具', click: () => wc.openDevTools({ mode: 'detach' }) }
+    );
+    Menu.buildFromTemplate(menuItems).popup({ window: parentWin || mainWindow });
+  });
 }
 
 function computeViewBounds() {
@@ -357,36 +430,13 @@ async function ensureAccountView(account) {
     });
   });
 
-  // Right-click context menu inside web view
-  wc.on('context-menu', (_e, params) => {
-    const menuItems = [];
-    if (params.selectionText) {
-      menuItems.push({ role: 'copy', label: '复制' });
-    }
-    if (params.isEditable) {
-      menuItems.push({ role: 'cut', label: '剪切' });
-      menuItems.push({ role: 'paste', label: '粘贴' });
-      menuItems.push({ role: 'selectAll', label: '全选' });
-    }
-    if (params.linkURL) {
-      menuItems.push({
-        label: '在默认浏览器打开链接',
-        click: () => shell.openExternal(params.linkURL)
-      });
-    }
-    if (menuItems.length > 0) menuItems.push({ type: 'separator' });
-    menuItems.push(
-      { label: '刷新页面', click: () => wc.reload() },
-      { label: '打开开发者工具', click: () => wc.openDevTools({ mode: 'detach' }) }
-    );
-    Menu.buildFromTemplate(menuItems).popup({ window: mainWindow });
-  });
+  attachContextMenu(wc, mainWindow);
 
   accountViews.set(account.id, view);
-  const targetUrl = (account.url || '').trim() || settings.defaultUrl || DEFAULT_MUSE_URL;
+  const targetUrl = (account.url || '').trim() || settings.defaultUrl || DEFAULT_HARK_URL;
   wc.loadURL(targetUrl).catch((err) => console.error('loadURL error:', err));
 
-  notifyRenderer('running-accounts-changed', Array.from(accountViews.keys()));
+  notifyRunningAccounts();
   return view;
 }
 
@@ -442,7 +492,6 @@ function destroyAccountView(accountId) {
       view.webContents.close();
     } catch (_) {}
     accountViews.delete(accountId);
-    notifyRenderer('running-accounts-changed', Array.from(accountViews.keys()));
   }
   const pop = popoutWindows.get(accountId);
   if (pop && !pop.isDestroyed()) {
@@ -457,14 +506,6 @@ function destroyAccountView(accountId) {
   }
   externalBrowserProcs.delete(accountId);
   notifyRunningAccounts();
-}
-
-function getAllRunningIds() {
-  return Array.from(new Set([...accountViews.keys(), ...externalBrowserProcs.keys()]));
-}
-
-function notifyRunningAccounts() {
-  notifyRenderer('running-accounts-changed', getAllRunningIds());
 }
 
 function findSystemBrowser(customPath) {
@@ -499,7 +540,7 @@ async function openInExternalBrowser(accountId) {
   const profileDir = getExternalProfileDir(account.id);
   fs.mkdirSync(profileDir, { recursive: true });
 
-  const targetUrl = (account.url || '').trim() || settings.defaultUrl || DEFAULT_MUSE_URL;
+  const targetUrl = (account.url || '').trim() || settings.defaultUrl || DEFAULT_HARK_URL;
   const args = [
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
@@ -516,21 +557,34 @@ async function openInExternalBrowser(accountId) {
   args.push(targetUrl);
 
   try {
+    const existing = externalBrowserProcs.get(account.id);
+    const hasLiveProc = Boolean(existing && !existing.killed && existing.exitCode === null);
+
     const child = spawn(browserExe, args, {
       detached: true,
       stdio: 'ignore'
     });
-    externalBrowserProcs.set(account.id, child);
-    notifyRunningAccounts();
-    child.on('exit', () => {
-      if (externalBrowserProcs.get(account.id) === child) {
-        externalBrowserProcs.delete(account.id);
-        notifyRunningAccounts();
-      }
-    });
+
+    // Keep tracking original main process if one is already alive so a fast-exiting launcher doesn't clear online status
+    if (!hasLiveProc) {
+      externalBrowserProcs.set(account.id, child);
+      notifyRunningAccounts();
+      child.on('exit', () => {
+        if (externalBrowserProcs.get(account.id) === child) {
+          externalBrowserProcs.delete(account.id);
+          notifyRunningAccounts();
+        }
+      });
+    }
+
     child.unref();
     const browserName = path.basename(browserExe).toLowerCase().includes('chrome') ? 'Chrome' : 'Edge';
-    return { ok: true, browserName, profileDir };
+    return {
+      ok: true,
+      browserName,
+      profileDir,
+      proxyAuthWarning: Boolean(parsedProxy && parsedProxy.auth)
+    };
   } catch (err) {
     return { ok: false, error: `启动独立浏览器失败：${err.message}` };
   }
@@ -589,29 +643,69 @@ async function openPopoutWindow(accountId) {
     return { action: 'deny' };
   });
 
-  const targetUrl = (account.url || '').trim() || settings.defaultUrl || DEFAULT_MUSE_URL;
+  attachContextMenu(win.webContents, win);
+
+  const targetUrl = (account.url || '').trim() || settings.defaultUrl || DEFAULT_HARK_URL;
   win.loadURL(targetUrl).catch((err) => console.error('Popout loadURL error:', err));
-  win.on('closed', () => popoutWindows.delete(accountId));
+  win.on('closed', () => {
+    popoutWindows.delete(accountId);
+    notifyRunningAccounts();
+  });
   popoutWindows.set(accountId, win);
+  notifyRunningAccounts();
   return { ok: true };
 }
 
 // ---------- Main Window & Tray ----------
-function createTray() {
-  const iconPath = path.join(__dirname, 'assets', 'icon.png');
-  const icon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
-  tray = new Tray(icon);
-  tray.setToolTip('Hark 多账号工作台');
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
 
-  const contextMenu = Menu.buildFromTemplate([
+function buildAccountTrayItem(acc, runningSet) {
+  const isRunning = runningSet.has(acc.id);
+  return {
+    label: `${isRunning ? '● ' : '○ '}${acc.name}`,
+    click: () => {
+      showMainWindow();
+      notifyRenderer('tray-select-account', acc.id);
+    }
+  };
+}
+
+function rebuildTrayMenu() {
+  if (!tray) return;
+  const runningSet = new Set(getAllRunningIds());
+  const template = [];
+
+  if (accounts.length > 0) {
+    const primaryAccounts = accounts.slice(0, 15);
+    for (const acc of primaryAccounts) {
+      template.push(buildAccountTrayItem(acc, runningSet));
+    }
+    if (accounts.length > 15) {
+      template.push({
+        label: `更多账号 (${accounts.length - 15})`,
+        submenu: accounts.slice(15).map((acc) => buildAccountTrayItem(acc, runningSet))
+      });
+    }
+    template.push({ type: 'separator' });
+    template.push({
+      label: '全部启动',
+      click: () => {
+        showMainWindow();
+        notifyRenderer('tray-launch-all');
+      }
+    });
+    template.push({ type: 'separator' });
+  }
+
+  template.push(
     {
       label: '显示主窗口',
-      click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-        }
-      }
+      click: () => showMainWindow()
     },
     { type: 'separator' },
     {
@@ -621,23 +715,73 @@ function createTray() {
         app.quit();
       }
     }
-  ]);
+  );
 
-  tray.setContextMenu(contextMenu);
-  tray.on('double-click', () => {
-    if (mainWindow) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+  tray.setContextMenu(Menu.buildFromTemplate(template));
+  tray.setToolTip(`Hark 多账号工作台（在线 ${runningSet.size} / 共 ${accounts.length}）`);
+}
+
+function createTray() {
+  const iconPath = path.join(__dirname, 'assets', 'icon.png');
+  const icon = nativeImage.createFromPath(iconPath).resize({ width: 16, height: 16 });
+  tray = new Tray(icon);
+  rebuildTrayMenu();
+  tray.on('double-click', () => showMainWindow());
+}
+
+function isBoundsVisible(bounds) {
+  if (!bounds || typeof bounds.width !== 'number' || typeof bounds.height !== 'number') {
+    return false;
+  }
+  if (bounds.width < 400 || bounds.height < 300) return false;
+  if (typeof bounds.x !== 'number' || typeof bounds.y !== 'number') return true;
+
+  const displays = screen.getAllDisplays();
+  const centerX = bounds.x + bounds.width / 2;
+  const centerY = bounds.y + bounds.height / 2;
+  return displays.some((d) => {
+    const wa = d.workArea;
+    return (
+      centerX >= wa.x &&
+      centerX <= wa.x + wa.width &&
+      centerY >= wa.y &&
+      centerY <= wa.y + wa.height
+    );
   });
 }
 
+function persistWindowBoundsNow() {
+  if (!mainWindow || mainWindow.isDestroyed() || !settings) return;
+  const normal = mainWindow.getNormalBounds();
+  settings.windowBounds = {
+    x: normal.x,
+    y: normal.y,
+    width: normal.width,
+    height: normal.height,
+    isMaximized: mainWindow.isMaximized()
+  };
+  saveSettings(settings);
+}
+
+function schedulePersistWindowBounds() {
+  if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+  saveBoundsTimer = setTimeout(() => {
+    saveBoundsTimer = null;
+    persistWindowBoundsNow();
+  }, 300);
+}
+
 function createMainWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1380,
-    height: 880,
+  const startHidden = process.argv.includes('--hidden');
+  const savedBounds = isBoundsVisible(settings.windowBounds) ? settings.windowBounds : null;
+  sidebarWidth = settings.sidebarCollapsed ? 68 : 256;
+
+  const winOptions = {
+    width: savedBounds ? savedBounds.width : 1380,
+    height: savedBounds ? savedBounds.height : 880,
     minWidth: 960,
     minHeight: 620,
+    show: !startHidden,
     title: 'Hark 多账号工作台',
     icon: path.join(__dirname, 'assets', 'icon.png'),
     backgroundColor: '#0f172a',
@@ -647,18 +791,42 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false
     }
-  });
+  };
+
+  if (savedBounds && typeof savedBounds.x === 'number' && typeof savedBounds.y === 'number') {
+    winOptions.x = savedBounds.x;
+    winOptions.y = savedBounds.y;
+  }
+
+  mainWindow = new BrowserWindow(winOptions);
+
+  if (!startHidden && savedBounds && savedBounds.isMaximized) {
+    mainWindow.maximize();
+  }
 
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
   mainWindow.on('resize', () => {
     updateActiveViewBounds();
+    schedulePersistWindowBounds();
   });
 
-  mainWindow.on('maximize', () => setTimeout(updateActiveViewBounds, 50));
-  mainWindow.on('unmaximize', () => setTimeout(updateActiveViewBounds, 50));
+  mainWindow.on('move', () => {
+    schedulePersistWindowBounds();
+  });
+
+  mainWindow.on('maximize', () => {
+    setTimeout(updateActiveViewBounds, 50);
+    schedulePersistWindowBounds();
+  });
+
+  mainWindow.on('unmaximize', () => {
+    setTimeout(updateActiveViewBounds, 50);
+    schedulePersistWindowBounds();
+  });
 
   mainWindow.on('close', (event) => {
+    persistWindowBoundsNow();
     if (!isQuitting && settings.minimizeToTray) {
       event.preventDefault();
       mainWindow.hide();
@@ -673,17 +841,34 @@ function registerIpcHandlers() {
     settings,
     activeAccountId,
     runningAccountIds: getAllRunningIds(),
-    dataPath: app.getPath('userData')
+    embeddedAccountIds: Array.from(accountViews.keys()),
+    externalAccountIds: Array.from(externalBrowserProcs.keys()),
+    popoutAccountIds: Array.from(popoutWindows.keys()),
+    dataPath: app.getPath('userData'),
+    isPackaged: app.isPackaged,
+    version: app.getVersion(),
+    detectedBrowserPath: findSystemBrowser('')
   }));
 
   ipcMain.handle('switch-account', async (_e, accountId) => {
     return await switchToAccount(accountId);
   });
 
+  ipcMain.handle('detach-active-view', () => {
+    detachActiveView();
+    return { ok: true };
+  });
+
   ipcMain.handle('launch-all-accounts', async () => {
     if (settings.externalBrowserMode) {
+      const results = [];
       for (const acc of accounts) {
-        await openInExternalBrowser(acc.id);
+        const res = await openInExternalBrowser(acc.id);
+        results.push(res);
+      }
+      const failed = results.find((r) => !r.ok);
+      if (failed) {
+        return { ok: false, error: failed.error };
       }
       return { ok: true, count: accounts.length, external: true };
     }
@@ -701,7 +886,7 @@ function registerIpcHandlers() {
       id: generateId(),
       name: (payload.name || '').trim() || `Hark 账号 ${accounts.length + 1}`,
       note: (payload.note || '').trim(),
-      url: (payload.url || '').trim() || settings.defaultUrl || DEFAULT_MUSE_URL,
+      url: (payload.url || '').trim() || settings.defaultUrl || DEFAULT_HARK_URL,
       proxy: (payload.proxy || '').trim(),
       userAgent: (payload.userAgent || '').trim(),
       color: payload.color || '#6366f1',
@@ -709,6 +894,7 @@ function registerIpcHandlers() {
     };
     accounts.push(newAcc);
     saveAccounts(accounts);
+    rebuildTrayMenu();
     return { ok: true, account: newAcc, accounts };
   });
 
@@ -720,15 +906,16 @@ function registerIpcHandlers() {
       ...accounts[idx],
       name: (payload.name || '').trim() || accounts[idx].name,
       note: (payload.note || '').trim(),
-      url: (payload.url || '').trim() || settings.defaultUrl || DEFAULT_MUSE_URL,
+      url: (payload.url || '').trim() || settings.defaultUrl || DEFAULT_HARK_URL,
       proxy: (payload.proxy || '').trim(),
       userAgent: (payload.userAgent || '').trim(),
       color: payload.color || accounts[idx].color
     };
     accounts[idx] = updated;
     saveAccounts(accounts);
+    rebuildTrayMenu();
 
-    // Apply proxy / UA updates immediately to running session
+    // Apply proxy / UA updates immediately to running sessions
     const partition = getPartition(updated.id);
     const ses = session.fromPartition(partition);
     const ua = updated.userAgent || settings.userAgent || DEFAULT_USER_AGENT;
@@ -737,8 +924,26 @@ function registerIpcHandlers() {
     if (accountViews.has(updated.id)) {
       accountViews.get(updated.id).webContents.setUserAgent(ua);
     }
+    const pop = popoutWindows.get(updated.id);
+    if (pop && !pop.isDestroyed()) {
+      pop.webContents.setUserAgent(ua);
+    }
 
     return { ok: true, account: updated, accounts };
+  });
+
+  ipcMain.handle('move-account', (_e, { accountId, direction }) => {
+    const idx = accounts.findIndex((a) => a.id === accountId);
+    if (idx === -1) return { ok: false, error: '账号不存在' };
+    const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (targetIdx < 0 || targetIdx >= accounts.length) {
+      return { ok: false, error: '已到达边界' };
+    }
+    const [moved] = accounts.splice(idx, 1);
+    accounts.splice(targetIdx, 0, moved);
+    saveAccounts(accounts);
+    rebuildTrayMenu();
+    return { ok: true, accounts };
   });
 
   ipcMain.handle('delete-account', async (_e, accountId) => {
@@ -764,7 +969,12 @@ function registerIpcHandlers() {
     }
 
     accounts.splice(idx, 1);
+    if (settings.lastActiveAccountId === accountId) {
+      settings.lastActiveAccountId = '';
+      saveSettings(settings);
+    }
     saveAccounts(accounts);
+    rebuildTrayMenu();
     return { ok: true, accounts };
   });
 
@@ -773,7 +983,7 @@ function registerIpcHandlers() {
       detachActiveView();
     }
     destroyAccountView(accountId);
-    return { ok: true, runningAccountIds: getAllRunningIds() };
+    return { ok: true, ...getRunningStatePayload() };
   });
 
   ipcMain.handle('clear-account-session', async (_e, accountId) => {
@@ -789,7 +999,7 @@ function registerIpcHandlers() {
       }
     } catch (_) {}
     if (accountViews.has(accountId)) {
-      const targetUrl = account.url || settings.defaultUrl || DEFAULT_MUSE_URL;
+      const targetUrl = account.url || settings.defaultUrl || DEFAULT_HARK_URL;
       await accountViews.get(accountId).webContents.loadURL(targetUrl);
     }
     return { ok: true };
@@ -801,6 +1011,82 @@ function registerIpcHandlers() {
 
   ipcMain.handle('open-external-browser', async (_e, accountId) => {
     return await openInExternalBrowser(accountId);
+  });
+
+  ipcMain.handle('open-profile-folder', (_e, accountId) => {
+    const profileDir = getExternalProfileDir(accountId);
+    fs.mkdirSync(profileDir, { recursive: true });
+    shell.openPath(profileDir);
+    return { ok: true, profileDir };
+  });
+
+  ipcMain.handle('detect-browser', () => {
+    return {
+      path: findSystemBrowser(settings.browserPath),
+      detectedDefault: findSystemBrowser('')
+    };
+  });
+
+  ipcMain.handle('pick-browser-path', async () => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: '选择独立浏览器可执行文件',
+      filters: [{ name: '可执行程序 (*.exe)', extensions: ['exe'] }],
+      properties: ['openFile']
+    });
+    if (canceled || !filePaths || filePaths.length === 0) {
+      return { ok: false, canceled: true };
+    }
+    return { ok: true, filePath: filePaths[0] };
+  });
+
+  ipcMain.handle('test-proxy', async (_e, rawProxy) => {
+    const trimmed = (rawProxy || '').trim();
+    const parsed = trimmed ? parseProxyString(trimmed) : null;
+    if (trimmed && !parsed) {
+      return {
+        ok: false,
+        error: '代理格式不正确，示例：http://127.0.0.1:7890 或 socks5://user:pass@ip:port'
+      };
+    }
+
+    const tempPartition = `temp_proxy_test_${generateId()}`;
+    const ses = session.fromPartition(tempPartition);
+    const startedAt = Date.now();
+
+    try {
+      if (parsed) {
+        if (parsed.auth) {
+          proxyAuthMap.set(tempPartition, parsed.auth);
+        }
+        await ses.setProxy({
+          proxyRules: parsed.proxyRules,
+          proxyBypassRules: 'localhost,127.0.0.1,<local>'
+        });
+      } else {
+        await ses.setProxy({ mode: 'system' });
+      }
+
+      const resp = await ses.fetch(settings.defaultUrl || DEFAULT_HARK_URL, {
+        method: 'HEAD',
+        signal: AbortSignal.timeout(8000)
+      });
+
+      return {
+        ok: true,
+        status: resp.status,
+        latencyMs: Date.now() - startedAt,
+        mode: parsed ? parsed.proxyRules : '系统代理/直连'
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err && err.message ? err.message : '连接超时或代理不可用'
+      };
+    } finally {
+      proxyAuthMap.delete(tempPartition);
+      ses.clearStorageData().catch(() => {});
+      ses.clearCache().catch(() => {});
+    }
   });
 
   // Navigation controls for active view
@@ -819,7 +1105,7 @@ function registerIpcHandlers() {
         wc.reload();
         break;
       case 'home':
-        wc.loadURL((acc && acc.url) || settings.defaultUrl || DEFAULT_MUSE_URL);
+        wc.loadURL((acc && acc.url) || settings.defaultUrl || DEFAULT_HARK_URL);
         break;
       case 'goto':
         if (value) {
@@ -862,15 +1148,27 @@ function registerIpcHandlers() {
   ipcMain.handle('save-settings', async (_e, newSettings) => {
     settings = { ...settings, ...newSettings };
     saveSettings(settings);
+    applyAutoLaunch(settings.autoLaunch);
 
-    // Re-apply proxy to all active account sessions
+    // Re-apply proxy & UA immediately to all active account sessions and popout windows
     for (const acc of accounts) {
-      if (accountViews.has(acc.id)) {
-        const partition = getPartition(acc.id);
-        const ses = session.fromPartition(partition);
+      const partition = getPartition(acc.id);
+      const ses = session.fromPartition(partition);
+      const ua = (acc.userAgent || '').trim() || settings.userAgent || DEFAULT_USER_AGENT;
+      ses.setUserAgent(ua);
+      if (accountViews.has(acc.id) || popoutWindows.has(acc.id)) {
         await applyProxyToSession(ses, partition, acc.proxy);
       }
+      if (accountViews.has(acc.id)) {
+        accountViews.get(acc.id).webContents.setUserAgent(ua);
+      }
+      const pop = popoutWindows.get(acc.id);
+      if (pop && !pop.isDestroyed()) {
+        pop.webContents.setUserAgent(ua);
+      }
     }
+
+    rebuildTrayMenu();
     return { ok: true, settings };
   });
 
@@ -880,15 +1178,34 @@ function registerIpcHandlers() {
   });
 
   // Export / Import account configurations (JSON)
-  ipcMain.handle('export-accounts', async () => {
+  ipcMain.handle('export-accounts', async (_e, options = {}) => {
+    const stripProxyAuth = Boolean(options && options.stripProxyAuth);
     const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
       title: '导出账号列表配置',
-      defaultPath: 'muse-accounts-backup.json',
+      defaultPath: 'hark-accounts-backup.json',
       filters: [{ name: 'JSON 配置文件', extensions: ['json'] }]
     });
     if (canceled || !filePath) return { ok: false, canceled: true };
-    fs.writeFileSync(filePath, JSON.stringify({ accounts, settings }, null, 2), 'utf8');
-    return { ok: true, filePath };
+
+    const exportAccounts = stripProxyAuth
+      ? accounts.map((acc) => ({
+          ...acc,
+          proxy: stripProxyCredentials(acc.proxy)
+        }))
+      : accounts;
+    const exportSettings = stripProxyAuth
+      ? {
+          ...settings,
+          globalProxy: stripProxyCredentials(settings.globalProxy)
+        }
+      : settings;
+
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({ accounts: exportAccounts, settings: exportSettings }, null, 2),
+      'utf8'
+    );
+    return { ok: true, filePath, stripped: stripProxyAuth };
   });
 
   ipcMain.handle('import-accounts', async () => {
@@ -913,7 +1230,7 @@ function registerIpcHandlers() {
           id,
           name: String(item.name).trim(),
           note: String(item.note || '').trim(),
-          url: String(item.url || settings.defaultUrl || DEFAULT_MUSE_URL).trim(),
+          url: String(item.url || settings.defaultUrl || DEFAULT_HARK_URL).trim(),
           proxy: String(item.proxy || '').trim(),
           userAgent: String(item.userAgent || '').trim(),
           color: item.color || '#6366f1',
@@ -922,6 +1239,7 @@ function registerIpcHandlers() {
         added++;
       }
       saveAccounts(accounts);
+      rebuildTrayMenu();
       return { ok: true, added, accounts };
     } catch (err) {
       return { ok: false, error: `解析失败：${err.message}` };
@@ -931,16 +1249,13 @@ function registerIpcHandlers() {
 
 // ---------- App Lifecycle ----------
 app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-  }
+  showMainWindow();
 });
 
 app.whenReady().then(() => {
   settings = loadSettings();
   accounts = loadAccounts();
+  applyAutoLaunch(settings.autoLaunch);
   registerIpcHandlers();
   createMainWindow();
   createTray();

@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title Hark 多账号工作台 - 打包 Windows EXE
+title Hark 多账号工作台 - 打包 Windows 安装版与便携版
 cd /d "%~dp0"
 
 where node >nul 2>nul
@@ -23,7 +23,7 @@ if not exist "node_modules" (
   )
 )
 
-echo [2/2] 正在打包 Windows 便携版与安装版 EXE（输出到 dist 目录）...
+echo [2/2] 正在打包 Windows 安装版与绿色便携版 EXE（输出到 dist 目录）...
 set ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 set ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/
 call npm run build:win
@@ -34,6 +34,8 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-echo [完成] 打包成功！EXE 文件已生成在 dist 文件夹中。
+echo [完成] 打包成功！以下产物已生成在 dist 文件夹中：
+echo   - Windows 安装版：Hark多账号工作台-*-Windows安装版.exe
+echo   - 绿色便携版：    Hark多账号工作台-*-绿色便携版.exe
 explorer dist
 pause
